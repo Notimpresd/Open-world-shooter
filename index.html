@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Open Map Shooter (Single-file)</title>
+  <style>
+    html,body{height:100%;margin:0;background:#111;color:#ddd;font-family:Arial,Helvetica,sans-serif}
+    #gameWrap{display:flex;flex-direction:column;height:100%}
+    #topbar{padding:8px 12px;background:#0f1720;display:flex;justify-content:space-between;align-items:center}
+    #hud{font-size:14px}
+    #canvasWrap{flex:1;display:flex;align-items:stretch}
+    canvas{background:#8fbfd4;display:block;margin:auto;box-shadow:0 8px 30px rgba(0,0,0,.6);border-radius:6px}
+    .stat{margin-left:12px}
+    #instructions{font-size:13px;color:#9aa}
+    #legend{font-size:13px;color:#9aa}
+    button{background:#1f2937;color:#fff;border:0;padding:6px 10px;border-radius:6px;cursor:pointer}
+    button:hover{opacity:.9}
+  </style>
+</head>
+<body>
+<div id="gameWrap">
+  <div id="topbar">
+    <div id="hud">
+      <span id="hp">HP: 100</span>
+      <span class="stat">Ammo: ∞</span>
+      <span class="stat">Enemies: <span id="enemyCount">0</span></span>
+      <span class="stat">Score: <span id="score">0</span></span>
+    </div>
+    <div>
+      <button id="respawnBtn">Respawn</button>
+      <span id="instructions">WASD to move • Mouse to aim • Click to shoot • Pickups upgrade stats</span>
+    </div>
+  </div>
+  <div id="canvasWrap">
+    <canvas id="game" width="1024" height="640"></canvas>
+  </div>
+</div>
+
+<script>
+/*
+  Open-map shooter
+  - Single-file HTML/JS game using canvas
+  - Controls: WASD/Arrow keys to move, mouse aims, left-click to shoot
+  - Features: trees (obstacles), AI driver enemies that move & shoot, pickups that upgrade player
+  - Upgrades: damage, fire rate, speed, range
+  - Camera follows player on a larger map
+*/
+
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+
+  // Map settings
+  const MAP_W = 3000;
+  const MAP_H = 2000;
+  const TILE = 64;
+
+  // Game state
+  let keys = {};
+  let mouse = {x:0,y:0,down:false};
+  let lastTime = performance.now();
+  let spawnTimer = 0;
+
+  const player = {
+    x: MAP_W/2, y: MAP_H/2, w:28, h:28,
+    angle:0, speed:220, hp:100, maxHp:100,
+    fireCooldown: 0.35, fireTimer:0,
+    bulletSpeed: 700, bulletRange: 700, bulletDamage: 20,
+    score:0
+  };
+
+  const enemies = [];
+  const bullets = []; // {x,y,vx,vy,owner,life,damage}
+  const pickups = [];
+  const trees = [];
+
+  const UI = {
+    hpEl: document.getElementById('hp'),
+    enemyCount: document.getElementById('enemyCount'),
+    score: document.getElementById('score')
+  }
+
+  // Utilities
+  function rand(min,max){return Math.random()*(max-min)+min}
+  function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
+  function dist(a,b,c,d){const dx=a-c,dy=b-d;return Math.hypot(dx,dy)}
+  function angleTo(a,b,c,d){return Math.atan2(d-b,c-a)}
+
+  // Generate trees
+  function generateTrees(n=120){
+    for(let i=0;i<n;i++){
+      const tx = rand(100, MAP_W-100);
+      const ty = rand(100, MAP_H-100);
+      const r = rand(18,40);
+      trees.push({x:tx,y:ty,r});
+    }
+  }
+
+  // Spawn pickups: types: damage, firerate, speed, range, heal
+  function spawnPickup(x,y){
+    const types = ['damage','firerate','speed','range','heal'];
+    const type = types[Math.floor(rand(0,types.length))];
+    pickups.push({x,y,type,ttl:30});
+  }
+
+  // Spawn enemy
+  function spawnEnemy(x,y){
+    const e = {
+      x,y,w:30,h:30,angle:0,
+      speed: 110 + rand(-20,40),
+      hp: 60 + Math.floor(rand(0,40)),
+      fireCooldown: 1.2 - Math.random()*0.6,
+      fireTimer: rand(0,1),
+      id: Math.random().toString(36).slice(2,9),
+      state: 'seek', // or 'wander'
+      changeDirTimer: rand(0.3,2),
+      dir: rand(0,Math.PI*2),
+      lastShotAt: 0
+    };
+    enemies.push(e);
+  }
+
+  // Collisions
+  function pointInTree(x,y){
+    for(const t of trees){
+      if(dist(x,y,t.x,t.y) < t.r+4) return t;
+    }
+    return null;
+  }
+
+  function circleCollide(x,y,r,obj){
+    const dx = x-obj.x, dy = y-obj.y; return dx*dx+dy*dy <= (r+obj.r)*(r+obj.r);
+  }
+
+  // Shooting
+  function shoot(x,y,angle,owner,damage,speed,range){
+    const vx = Math.cos(angle)*speed;
+    const vy = Math.sin(angle)*speed;
+    bullets.push({x,y,vx,vy,owner,life:range/speed,damage});
+  }
+
+  // Camera
+  const cam = {x:0,y:0,w:W,h:H};
+  function updateCamera(){
+    cam.x = clamp(player.x - W/2, 0, MAP_W - W);
+    cam.y = clamp(player.y - H/2, 0, MAP_H - H);
+  }
+
+  // Input
+  window.addEventListener('keydown', e => {keys[e.key.toLowerCase()]=true});
+  window.addEventListener('keyup', e => {keys[e.key.toLowerCase()]=false});
+  canvas.addEventListener('mousemove', e => {
+    const rect = canvas.getBoundingClientRect();
+    mouse.x = e.clientX - rect.left; mouse.y = e.clientY - rect.top;
+  });
+  canvas.addEventListener('mousedown', e => {mouse.down=true});
+  canvas.addEventListener('mouseup', e => {mouse.down=false});
+
+  document.getElementById('respawnBtn').addEventListener('click', ()=>{
+    player.hp = player.maxHp; player.x = MAP_W/2; player.y = MAP_H/2; player.score = 0; enemies.length=0; bullets.length=0; pickups.length=0;
+  });
+
+  // Initialize
+  generateTrees(140);
+  // create some enemy spawn points
+  for(let i=0;i<8;i++) spawnEnemy(rand(200,MAP_W-200), rand(200,MAP_H-200));
+  for(let i=0;i<12;i++) spawnPickup(rand(200,MAP_W-200), rand(200,MAP_H-200));
+
+  // Game loop
+  function loop(now){
+    const dt = Math.min((now-lastTime)/1000, 0.033);
+    lastTime = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  function update(dt){
+    // Player aim angle
+    const worldMouseX = cam.x + mouse.x;
+    const worldMouseY = cam.y + mouse.y;
+    player.angle = angleTo(player.x, player.y, worldMouseX, worldMouseY);
+
+    // Movement
+    let vx = 0, vy = 0;
+    if(keys['w']||keys['arrowup']) vy -= 1;
+    if(keys['s']||keys['arrowdown']) vy += 1;
+    if(keys['a']||keys['arrowleft']) vx -= 1;
+    if(keys['d']||keys['arrowright']) vx += 1;
+    const mag = Math.hypot(vx,vy) || 1;
+    const sp = player.speed;
+    player.x += (vx/mag)*sp*dt;
+    player.y += (vy/mag)*sp*dt;
+    // collision with trees: simple push back
+    for(const t of trees){
+      const dx = player.x - t.x; const dy = player.y - t.y; const d = Math.hypot(dx,dy);
+      if(d < t.r + Math.max(player.w,player.h)/2){
+        const overlap = t.r + Math.max(player.w,player.h)/2 - d;
+        if(d>0){ player.x += dx/d * overlap; player.y += dy/d * overlap; }
+      }
+    }
+    player.x = clamp(player.x, 10, MAP_W-10);
+    player.y = clamp(player.y, 10, MAP_H-10);
+
+    // Shooting (player)
+    player.fireTimer -= dt;
+    if(mouse.down && player.fireTimer <= 0){
+      player.fireTimer = player.fireCooldown;
+      const muzzleX = player.x + Math.cos(player.angle)*(player.w/2+6);
+      const muzzleY = player.y + Math.sin(player.angle)*(player.h/2+6);
+      shoot(muzzleX, muzzleY, player.angle, 'player', player.bulletDamage, player.bulletSpeed, player.bulletRange);
+    }
+
+    // Bullets update
+    for(let i=bullets.length-1;i>=0;i--){
+      const b = bullets[i];
+      b.x += b.vx*dt; b.y += b.vy*dt; b.life -= dt;
+      // check collisions with trees -> destroy
+      const tHit = pointInTree(b.x,b.y);
+      if(tHit) { bullets.splice(i,1); continue; }
+      // check boundaries
+      if(b.x<0||b.x>MAP_W||b.y<0||b.y>MAP_H||b.life<=0){ bullets.splice(i,1); continue; }
+
+      if(b.owner === 'player'){
+        // hit enemies
+        for(let j=enemies.length-1;j>=0;j--){
+          const e = enemies[j];
+          if(dist(b.x,b.y,e.x,e.y) < 18){
+            e.hp -= b.damage;
+            bullets.splice(i,1);
+            if(e.hp <= 0){
+              // enemy dies
+              spawnPickup(e.x+rand(-16,16), e.y+rand(-16,16));
+              player.score += 10;
+              enemies.splice(j,1);
+            }
+            break;
+          }
+        }
+      } else {
+        // enemy bullet hits player
+        if(dist(b.x,b.y,player.x,player.y) < 18){
+          player.hp -= b.damage;
+          bullets.splice(i,1);
+          if(player.hp <= 0) {
+            player.hp = 0; // dead
+          }
+        }
+      }
+    }
+
+    // Enemies AI
+    for(const e of enemies){
+      // choose behavior
+      const dToPlayer = dist(e.x,e.y,player.x,player.y);
+      // line of sight simple: no trees between (not implemented fully); use distance
+      if(dToPlayer < 420){
+        // seek
+        e.state = 'seek';
+        const ang = angleTo(e.x,e.y,player.x,player.y);
+        // try to move toward player but avoid trees by small random steering
+        e.x += Math.cos(ang) * e.speed * dt;
+        e.y += Math.sin(ang) * e.speed * dt;
+
+        // shooting
+        e.fireTimer -= dt;
+        if(e.fireTimer <= 0 && dToPlayer < 650){
+          e.fireTimer = e.fireCooldown;
+          // shoot toward player with some inaccuracy depending on distance
+          const inacc = Math.min(0.5, 0.001 * dToPlayer * (0.3 + Math.random()*0.8));
+          const angShot = ang + rand(-inacc, inacc);
+          const muzzleX = e.x + Math.cos(angShot)*(e.w/2+6);
+          const muzzleY = e.y + Math.sin(angShot)*(e.h/2+6);
+          shoot(muzzleX, muzzleY, angShot, 'enemy', 12, 420, 900);
+        }
+      } else {
+        // wander
+        e.state = 'wander';
+        e.changeDirTimer -= dt;
+        if(e.changeDirTimer <= 0){ e.dir = rand(0,Math.PI*2); e.changeDirTimer = rand(0.6,2.2); }
+        e.x += Math.cos(e.dir) * e.speed * 0.6 * dt;
+        e.y += Math.sin(e.dir) * e.speed * 0.6 * dt;
+      }
+      // keep inside map
+      e.x = clamp(e.x, 10, MAP_W-10);
+      e.y = clamp(e.y, 10, MAP_H-10);
+      // avoid trees
+      for(const t of trees){
+        const dx = e.x - t.x; const dy = e.y - t.y; const d = Math.hypot(dx,dy);
+        if(d < t.r + 14){
+          if(d>0) { e.x += dx/d*(t.r + 14 - d); e.y += dy/d*(t.r + 14 - d); }
+        }
+      }
+    }
+
+    // pickups
+    for(let i=pickups.length-1;i>=0;i--){
+      const p = pickups[i];
+      p.ttl -= dt;
+      if(p.ttl <= 0) { pickups.splice(i,1); continue; }
+      if(dist(p.x,p.y,player.x,player.y) < 32){
+        // apply upgrade
+        if(p.type === 'damage'){ player.bulletDamage += 6; }
+        if(p.type === 'firerate'){ player.fireCooldown = Math.max(0.08, player.fireCooldown - 0.055); }
+        if(p.type === 'speed'){ player.speed += 18; }
+        if(p.type === 'range'){ player.bulletRange += 180; player.bulletSpeed += 60; }
+        if(p.type === 'heal'){ player.hp = Math.min(player.maxHp, player.hp + 35); }
+        player.score += 5;
+        pickups.splice(i,1);
+      }
+    }
+
+    // spawn logic
+    spawnTimer -= dt;
+    if(spawnTimer <= 0){
+      // spawn enemy near edges or around player
+      spawnTimer = Math.max(0.6, 1.8 - player.score/200);
+      const ex = rand(80, MAP_W-80);
+      const ey = rand(80, MAP_H-80);
+      spawnEnemy(ex,ey);
+    }
+
+    // UI update
+    UI.hpEl.textContent = `HP: ${Math.round(player.hp)}`;
+    UI.enemyCount.textContent = enemies.length;
+    UI.score.textContent = player.score;
+
+    updateCamera();
+  }
+
+  // Drawing
+  function drawGrid(){
+    ctx.save();
+    ctx.translate(-cam.x,-cam.y);
+    // grass pattern
+    const size = 80;
+    ctx.globalAlpha = 0.08;
+    ctx.fillStyle = '#0b5f4a';
+    for(let x=0;x<MAP_W;x+=size){
+      for(let y=0;y<MAP_H;y+=size){
+        ctx.fillRect(x,y,size-8,size-8);
+      }
+    }
+    ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+
+  function draw(){
+    ctx.clearRect(0,0,W,H);
+    // background
+    ctx.fillStyle = '#6db0d0'; ctx.fillRect(0,0,W,H);
+
+    // draw map offset
+    ctx.save(); ctx.translate(-cam.x,-cam.y);
+
+    // ground
+    ctx.fillStyle = '#2e8b57'; ctx.fillRect(0,0,MAP_W,MAP_H);
+
+    // trees
+    for(const t of trees){
+      // trunk
+      ctx.beginPath(); ctx.fillStyle = '#5a3b2b'; ctx.fillRect(t.x-6, t.y - t.r*0.3, 12, t.r*0.6);
+      // crown
+      ctx.beginPath(); ctx.fillStyle = '#1f7a2f'; ctx.arc(t.x, t.y - t.r*0.15, t.r, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.fillStyle = '#176829'; ctx.arc(t.x - t.r*0.3, t.y - t.r*0.4, t.r*0.6, 0, Math.PI*2); ctx.fill();
+    }
+
+    // pickups
+    for(const p of pickups){
+      ctx.save();
+      ctx.translate(p.x,p.y);
+      ctx.globalAlpha = Math.max(0.2, p.ttl/3);
+      ctx.beginPath();
+      if(p.type === 'damage') { ctx.fillStyle = '#ffb86b'; ctx.arc(0,0,10,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#512a00'; ctx.fillText('D', -4,4); }
+      if(p.type === 'firerate'){ ctx.fillStyle = '#a0e7ff'; ctx.arc(0,0,10,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#003b4d'; ctx.fillText('F', -4,4); }
+      if(p.type === 'speed'){ ctx.fillStyle = '#ff6b6b'; ctx.arc(0,0,10,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#330000'; ctx.fillText('S', -4,4); }
+      if(p.type === 'range'){ ctx.fillStyle = '#b28bff'; ctx.arc(0,0,10,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#2b0036'; ctx.fillText('R', -4,4); }
+      if(p.type === 'heal'){ ctx.fillStyle = '#7fff9e'; ctx.arc(0,0,10,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#003d1b'; ctx.fillText('+', -4,4); }
+      ctx.restore();
+    }
+
+    // enemies
+    for(const e of enemies){
+      ctx.save();
+      ctx.translate(e.x,e.y);
+      ctx.rotate(e.state === 'seek' ? angleTo(e.x,e.y,player.x,player.y) : e.dir);
+      // body
+      ctx.fillStyle = '#442222'; ctx.fillRect(-e.w/2,-e.h/2,e.w,e.h);
+      // turret
+      ctx.fillStyle = '#262626'; ctx.fillRect(6,-6,20,12);
+      // health bar
+      ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(-16,-20,32,6);
+      ctx.fillStyle = '#c43d3d'; ctx.fillRect(-16,-20, 32 * clamp(e.hp/100,0,1),6);
+      ctx.restore();
+    }
+
+    // bullets
+    for(const b of bullets){
+      ctx.beginPath(); ctx.fillStyle = (b.owner==='player')? '#ffeaa7':'#ff7675'; ctx.arc(b.x,b.y,4,0,Math.PI*2); ctx.fill();
+    }
+
+    // player
+    ctx.save(); ctx.translate(player.x, player.y); ctx.rotate(player.angle);
+    // shadow
+    ctx.beginPath(); ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.ellipse(0+6, 12, 18, 8, 0, 0, Math.PI*2); ctx.fill();
+    // body
+    ctx.fillStyle = '#1b9aaa'; ctx.fillRect(-player.w/2, -player.h/2, player.w, player.h);
+    // turret
+    ctx.fillStyle = '#0c5b66'; ctx.fillRect(6,-8,26,16);
+    ctx.restore();
+
+    // Map border
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)'; ctx.lineWidth = 6; ctx.strokeRect(0,0,MAP_W,MAP_H);
+
+    ctx.restore(); // camera translate
+
+    // HUD overlay (within canvas)
+    // Health bar
+    const hpPct = clamp(player.hp / player.maxHp, 0, 1);
+    ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.fillRect(12,12,220,20);
+    ctx.fillStyle = '#ff4d4f'; ctx.fillRect(12,12,220*hpPct,20);
+    ctx.strokeStyle = '#000'; ctx.strokeRect(12,12,220,20);
+
+    ctx.fillStyle = '#fff'; ctx.font = '14px Arial'; ctx.fillText(`HP: ${Math.round(player.hp)}/${player.maxHp}`, 18, 27);
+
+    // Controls hint
+    ctx.fillStyle = '#e6eef3'; ctx.font = '12px Arial'; ctx.fillText('WASD / Arrows - Move   Mouse - Aim   Click - Shoot', 12, H-14);
+  }
+
+  // Start
+  requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
